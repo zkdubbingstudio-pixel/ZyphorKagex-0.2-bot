@@ -40,6 +40,7 @@ ADMIN_ONLY_COMMANDS = (
     "/adduser",
     "/users",
     "/getlink",
+    "/debugaccess",
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co")
@@ -859,6 +860,36 @@ def webhook(subpath=''):
 
             if cmd_token in ADMIN_ONLY_COMMANDS and user_id not in ADMIN_IDS:
                 send_telegram_message(chat_id, "❌ Yeh command sirf Owner aur Admin hi use kar sakte hain!")
+                return jsonify({"status": "ok"}), 200
+
+            if cmd_token == "/debugaccess":
+                if len(parts) < 3:
+                    send_telegram_message(chat_id, "⚠️ Use: `/debugaccess <user_id> <ep_id>`")
+                    return jsonify({"status": "ok"}), 200
+                dbg_uid = parts[1].strip()
+                dbg_ep = parts[2].strip()
+                try:
+                    sub_raw = requests.get(
+                        f"{SUPABASE_URL}/rest/v1/user_subscriptions?user_id=eq.{dbg_uid}&select=*",
+                        headers=sb_headers(),
+                        timeout=5
+                    ).json()
+                    ep_raw = requests.get(
+                        f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{dbg_ep}&select=id,anime_name,episode_number",
+                        headers=sb_headers(),
+                        timeout=5
+                    ).json()
+                    has_acc = check_user_anime_access(int(dbg_uid) if dbg_uid.isdigit() else dbg_uid, dbg_ep)
+                    dbg_msg = (
+                        f"🔍 **Access Debug Report**\n\n"
+                        f"• **Access Result:** `{has_acc}`\n"
+                        f"• **UTC Now:** `{datetime.utcnow().isoformat()}`\n"
+                        f"• **Subscription Rows:** `{sub_raw}`\n"
+                        f"• **Episode Row:** `{ep_raw}`"
+                    )
+                    send_telegram_message(chat_id, dbg_msg, track_for_delete=False)
+                except Exception as e:
+                    send_telegram_message(chat_id, f"❌ Debug error: `{str(e)}`", track_for_delete=False)
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/ban":
