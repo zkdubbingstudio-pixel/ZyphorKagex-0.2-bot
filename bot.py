@@ -2,7 +2,7 @@ import os
 import uuid
 import requests
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
@@ -60,6 +60,27 @@ def sb_headers(json_body=False):
     if json_body:
         h["Content-Type"] = "application/json"
     return h
+
+
+def normalize_anime_name(name):
+    return " ".join(str(name or "").strip().lower().split())
+
+
+def parse_naive_utc(dt_str):
+    if not dt_str:
+        return None
+    try:
+        cleaned = str(dt_str).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        try:
+            fallback = str(dt_str).strip().replace("Z", "").split("+")[0]
+            return datetime.fromisoformat(fallback)
+        except Exception:
+            return None
 
 
 def track_bot_user(user_id):
@@ -343,14 +364,15 @@ def format_remaining_days(expires_str):
     if not expires_str:
         return "N/A"
     try:
-        cleaned = expires_str.replace("Z", "").split("+")[0]
-        exp_dt = datetime.fromisoformat(cleaned)
+        exp_dt = parse_naive_utc(expires_str)
+        if not exp_dt:
+            return str(expires_str)[:10]
         diff = exp_dt - datetime.utcnow()
         days_left = max(0, diff.days)
-        date_only = cleaned[:10]
+        date_only = str(expires_str).strip()[:10]
         return f"{days_left} din bache (Exp: {date_only})"
     except Exception:
-        return expires_str[:10]
+        return str(expires_str)[:10]
 
 
 def build_user_detail_view(admin_chat_id, user_idx):
@@ -469,24 +491,39 @@ def check_user_anime_access(user_id, episode_id):
     if user_id in ADMIN_IDS:
         return True
     try:
-        ep_url = f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{episode_id}&select=anime_name"
-        ep_res = requests.get(ep_url, headers=sb_headers(), timeout=5).json()
-        if not ep_res or not isinstance(ep_res, list):
+        uid_str = str(user_id).strip()
+        ep_id_str = str(episode_id).strip()
+        now = datetime.utcnow()
+
+        sub_url = f"{SUPABASE_URL}/rest/v1/user_subscriptions?user_id=eq.{uid_str}&select=anime_name,expires_at"
+        sub_res = requests.get(sub_url, headers=sb_headers(), timeout=5).json()
+        if not isinstance(sub_res, list) or not sub_res:
             return False
 
-        anime_name = ep_res[0].get("anime_name", "").strip().lower()
-        sub_url = f"{SUPABASE_URL}/rest/v1/user_subscriptions?user_id=eq.{user_id}"
-        sub_res = requests.get(sub_url, headers=sb_headers(), timeout=5).json()
+        active_animes = []
+        for sub in sub_res:
+            exp_dt = parse_naive_utc(sub.get("expires_at"))
+            sub_anime = normalize_anime_name(sub.get("anime_name"))
+            if exp_dt and sub_anime and exp_dt > now:
+                if sub_anime == "all":
+                    return True
+                active_animes.append(sub_anime)
 
-        if isinstance(sub_res, list):
-            now = datetime.utcnow()
-            for sub in sub_res:
-                expiry_str = sub.get("expires_at", "").replace("Z", "")
-                sub_anime = sub.get("anime_name", "").strip().lower()
-                if expiry_str and sub_anime:
-                    expiry = datetime.fromisoformat(expiry_str)
-                    if expiry > now and (sub_anime == anime_name or sub_anime == "all"):
-                        return True
+        if not active_animes:
+            return False
+
+        ep_url = f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{ep_id_str}&select=anime_name"
+        ep_res = requests.get(ep_url, headers=sb_headers(), timeout=5).json()
+        if not isinstance(ep_res, list) or not ep_res:
+            return False
+
+        anime_name = normalize_anime_name(ep_res[0].get("anime_name"))
+        if not anime_name:
+            return False
+
+        for sub_anime in active_animes:
+            if sub_anime == anime_name or sub_anime in anime_name or anime_name in sub_anime:
+                return True
     except Exception as e:
         print(f"Anime access check error: {e}")
     return False
@@ -528,15 +565,18 @@ def build_dynamic_join_keyboard(user_id, episode_id=None):
 
 
 def deliver_episode_link(chat_id, user_id, target_episode_id):
-    is_premium = check_user_anime_access(user_id, target_episode_id)
+    uid_clean = str(user_id).strip()
+    ep_clean = str(target_episode_id).strip()
+    is_premium = check_user_anime_access(uid_clean, ep_clean)
     if is_premium:
         try:
-            api_url = f"{WEB_APP_DOMAIN}/api/get-watch-token?episodeId={target_episode_id}&userId={user_id}"
-            res = requests.get(api_url, timeout=15).json()
+            api_url = f"{WEB_APP_DOMAIN}/api/get-watch-token?episodeId={ep_clean}&userId={uid_clean}"
+            resp = requests.get(api_url, timeout=15)
+            res = resp.json()
 
-            if res.get("success"):
+            if resp.ok and res.get("success") and res.get("token"):
                 token = res.get("token")
-                watch_url = f"{WEB_APP_DOMAIN}/watch.html?token={token}"
+                watch_url = f"{WEB_APP_DOMAIN}/watch.html?token={token}&userId={uid_clean}"
 
                 keyboard = {
                     "inline_keyboard": [
@@ -555,14 +595,15 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
                 )
                 send_telegram_message(chat_id, msg_text, reply_markup=keyboard)
             else:
-                send_telegram_message(chat_id, f"❌ Error: {res.get('message', 'Episode database mein nahi mila.')}")
+                err_detail = res.get("message") or res.get("error") or f"HTTP {resp.status_code}"
+                send_telegram_message(chat_id, f"❌ Watch token error: `{err_detail}`")
         except Exception as e:
-            send_telegram_message(chat_id, f"❌ Server connection error: {str(e)}")
+            send_telegram_message(chat_id, f"❌ Server connection error: `{str(e)}`")
     else:
         episode_ad_link = "https://shrinkme.click/default"
         try:
             ep_query_res = requests.get(
-                f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{target_episode_id}&select=ad_link",
+                f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{ep_clean}&select=ad_link",
                 headers=sb_headers(),
                 timeout=5
             ).json()
