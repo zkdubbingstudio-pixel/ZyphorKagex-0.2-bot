@@ -41,6 +41,7 @@ ADMIN_ONLY_COMMANDS = (
     "/users",
     "/getlink",
     "/debugaccess",
+    "/leakcheck",
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co")
@@ -860,6 +861,34 @@ def webhook(subpath=''):
 
             if cmd_token in ADMIN_ONLY_COMMANDS and user_id not in ADMIN_IDS:
                 send_telegram_message(chat_id, "❌ Yeh command sirf Owner aur Admin hi use kar sakte hain!")
+                return jsonify({"status": "ok"}), 200
+
+            if cmd_token == "/leakcheck":
+                if len(parts) < 2:
+                    send_telegram_message(chat_id, "⚠️ Use: `/leakcheck <ep_id>`")
+                    return jsonify({"status": "ok"}), 200
+
+                target_ep = parts[1].strip()
+                try:
+                    rows = requests.get(
+                        f"{SUPABASE_URL}/rest/v1/episode_tokens?episode_id=eq.{target_ep}&select=user_id,uses,expires_at,created_at&order=created_at.desc&limit=15",
+                        headers=sb_headers(),
+                        timeout=5
+                    ).json()
+
+                    if isinstance(rows, list) and len(rows) > 0:
+                        lines = []
+                        for r in rows:
+                            lines.append(
+                                f"• UID: `{r.get('user_id')}` | Uses: `{r.get('uses')}` | Created: `{str(r.get('created_at', ''))[:19]}`"
+                            )
+                        msg_out = f"🕵️ **Leak Trace (`{target_ep}`):**\n\n" + "\n".join(lines)
+                    else:
+                        msg_out = f"ℹ️ `{target_ep}` ke liye koi token log nahi mila."
+
+                    send_telegram_message(chat_id, msg_out, track_for_delete=False)
+                except Exception as e:
+                    send_telegram_message(chat_id, f"❌ Leakcheck error: `{str(e)}`", track_for_delete=False)
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/debugaccess":
