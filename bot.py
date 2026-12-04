@@ -42,6 +42,7 @@ ADMIN_ONLY_COMMANDS = (
     "/getlink",
     "/debugaccess",
     "/leakcheck",
+    "/flagleak",
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co")
@@ -863,28 +864,104 @@ def webhook(subpath=''):
                 send_telegram_message(chat_id, "❌ Yeh command sirf Owner aur Admin hi use kar sakte hain!")
                 return jsonify({"status": "ok"}), 200
 
+            if cmd_token == "/flagleak":
+                if len(parts) < 3:
+                    send_telegram_message(
+                        chat_id,
+                        "⚠️ Use: `/flagleak <user_id> <ep_id> [reason]`\n"
+                        "Example: `/flagleak 8435107266 ep_1796274576528 Leaked on channel`",
+                        track_for_delete=False
+                    )
+                    return jsonify({"status": "ok"}), 200
+
+                f_uid = parts[1].strip()
+                f_ep = parts[2].strip()
+                f_reason = full_text.split(maxsplit=3)[3].strip() if len(parts) > 3 else "Suspected episode leak"
+                f_label = get_telegram_user_label(f_uid)
+
+                try:
+                    h = sb_headers(True)
+                    h["Prefer"] = "resolution=ignore-duplicates,return=minimal"
+                    resp = requests.post(
+                        f"{SUPABASE_URL}/rest/v1/episode_tokens",
+                        json={
+                            "token": f"suspect_{uuid.uuid4().hex[:16]}",
+                            "episode_id": f_ep,
+                            "user_id": f_uid,
+                            "uses": 99,
+                            "expires_at": (datetime.utcnow() - timedelta(minutes=1)).isoformat()
+                        },
+                        headers=h,
+                        timeout=5
+                    )
+                    if resp.status_code in [200, 201, 204]:
+                        send_telegram_message(
+                            chat_id,
+                            f"🚨 **Leak Suspect Marked!**\n"
+                            f"• **Naam:** **{f_label}** (`{f_uid}`)\n"
+                            f"• **Episode:** `{f_ep}`\n"
+                            f"• **Reason:** {f_reason}",
+                            track_for_delete=False
+                        )
+                    else:
+                        send_telegram_message(chat_id, f"❌ Flag error: `{resp.text}`", track_for_delete=False)
+                except Exception as e:
+                    send_telegram_message(chat_id, f"❌ Error: `{str(e)}`", track_for_delete=False)
+                return jsonify({"status": "ok"}), 200
+
             if cmd_token == "/leakcheck":
                 if len(parts) < 2:
-                    send_telegram_message(chat_id, "⚠️ Use: `/leakcheck <ep_id>`")
+                    send_telegram_message(
+                        chat_id,
+                        "⚠️ Use: `/leakcheck <ep_id> [minutes_window]`\n"
+                        "Example: `/leakcheck ep_1796274576528` ya `/leakcheck ep_1796274576528 60`",
+                        track_for_delete=False
+                    )
                     return jsonify({"status": "ok"}), 200
 
                 target_ep = parts[1].strip()
+                window_mins = None
+                if len(parts) > 2 and parts[2].isdigit():
+                    window_mins = int(parts[2])
+
                 try:
                     rows = requests.get(
-                        f"{SUPABASE_URL}/rest/v1/episode_tokens?episode_id=eq.{target_ep}&select=user_id,uses,expires_at,created_at&order=created_at.desc&limit=15",
+                        f"{SUPABASE_URL}/rest/v1/episode_tokens?episode_id=eq.{target_ep}&select=user_id,uses,expires_at,created_at&order=created_at.desc&limit=50",
                         headers=sb_headers(),
                         timeout=5
                     ).json()
 
-                    if isinstance(rows, list) and len(rows) > 0:
-                        lines = []
+                    suspects = []
+                    cutoff_dt = datetime.utcnow() - timedelta(minutes=window_mins) if window_mins else None
+
+                    if isinstance(rows, list):
                         for r in rows:
+                            uses_val = int(r.get("uses") or 0)
+                            created_dt = parse_naive_utc(r.get("created_at"))
+                            if cutoff_dt and created_dt and created_dt < cutoff_dt:
+                                continue
+                            if uses_val > 1:
+                                suspects.append(r)
+
+                    if suspects:
+                        label_cache = {}
+                        lines = []
+                        for s in suspects[:15]:
+                            uid_val = str(s.get("user_id", "")).strip()
+                            if uid_val not in label_cache:
+                                label_cache[uid_val] = get_telegram_user_label(uid_val)
+                            u_label = label_cache[uid_val]
+                            u_cnt = int(s.get("uses") or 0)
+                            tag = "🚨 Flagged/Suspect" if u_cnt >= 99 else f"⚠️ Repeat/Anomaly (Uses: `{u_cnt}`)"
                             lines.append(
-                                f"• UID: `{r.get('user_id')}` | Uses: `{r.get('uses')}` | Created: `{str(r.get('created_at', ''))[:19]}`"
+                                f"• **{u_label}** (`{uid_val}`) — {tag} | Time: `{str(s.get('created_at', ''))[:19]}`"
                             )
-                        msg_out = f"🕵️ **Leak Trace (`{target_ep}`):**\n\n" + "\n".join(lines)
+                        msg_out = f"🕵️ **Suspect / Leak Report (`{target_ep}`):**\n\n" + "\n".join(lines)
                     else:
-                        msg_out = f"ℹ️ `{target_ep}` ke liye koi token log nahi mila."
+                        msg_out = (
+                            f"✅ **`{target_ep}` ke liye koi abnormal/suspect activity nahi mili.**\n"
+                            "Normal `Uses: 1` waale premium viewers ko hide rakha gaya hai."
+                        )
 
                     send_telegram_message(chat_id, msg_out, track_for_delete=False)
                 except Exception as e:
@@ -922,20 +999,42 @@ def webhook(subpath=''):
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/ban":
-                if len(parts) < 2:
-                    send_telegram_message(chat_id, "⚠️ Use: `/ban <user_id>`")
+                if len(parts) < 2 or not parts[1].strip():
+                    send_telegram_message(
+                        chat_id,
+                        "⚠️ Sahi format use karein:\n`/ban <user_id>`",
+                        track_for_delete=False
+                    )
                     return jsonify({"status": "ok"}), 200
+
                 target_id = parts[1].strip()
                 try:
                     h = sb_headers(True)
-                    h["Prefer"] = "resolution=ignore-duplicates,return=minimal"
-                    resp = requests.post(f"{SUPABASE_URL}/rest/v1/banned_users", json={"user_id": target_id}, headers=h, timeout=5)
+                    h["Prefer"] = "resolution=merge-duplicates,return=representation"
+                    resp = requests.post(
+                        f"{SUPABASE_URL}/rest/v1/banned_users",
+                        json={"user_id": target_id},
+                        headers=h,
+                        timeout=6
+                    )
                     if resp.status_code in [200, 201, 204]:
-                        send_telegram_message(chat_id, f"🚫 User `{target_id}` ko ban kar diya gaya hai.")
+                        send_telegram_message(
+                            chat_id,
+                            f"🚫 User `{target_id}` ko ban kar diya gaya hai.",
+                            track_for_delete=False
+                        )
                     else:
-                        send_telegram_message(chat_id, f"❌ Ban error: {resp.text}")
+                        send_telegram_message(
+                            chat_id,
+                            f"❌ Ban nahi ho paaya (Status `{resp.status_code}`):\n`{resp.text[:300]}`",
+                            track_for_delete=False
+                        )
                 except Exception as e:
-                    send_telegram_message(chat_id, f"❌ Error: {str(e)}")
+                    send_telegram_message(
+                        chat_id,
+                        f"❌ `/ban` error: `{str(e)[:300]}`",
+                        track_for_delete=False
+                    )
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/unban":
