@@ -55,6 +55,14 @@ PENDING_EPISODE_CACHE = {}
 ACTIVE_BROADCAST_CANCEL = {}
 
 
+def is_admin_user(user_id):
+    try:
+        uid_int = int(str(user_id).strip())
+        return uid_int in ADMIN_IDS
+    except Exception:
+        return str(user_id).strip() in [str(x) for x in ADMIN_IDS]
+
+
 def sb_headers(json_body=False):
     h = {
         "apikey": SUPABASE_KEY,
@@ -142,7 +150,7 @@ def has_requested_channel_3(user_id):
 
 
 def is_user_banned(user_id):
-    if user_id in ADMIN_IDS:
+    if is_admin_user(user_id):
         return False
     try:
         uid = str(user_id).strip()
@@ -491,7 +499,7 @@ def build_user_history_view(admin_chat_id, user_idx):
 
 
 def check_user_anime_access(user_id, episode_id):
-    if user_id in ADMIN_IDS:
+    if is_admin_user(user_id):
         return True
     try:
         uid_str = str(user_id).strip()
@@ -545,7 +553,7 @@ def is_single_channel_member(user_id, channel_id):
 
 
 def get_missing_channels(user_id):
-    if user_id in ADMIN_IDS:
+    if is_admin_user(user_id):
         return []
 
     missing = []
@@ -570,8 +578,9 @@ def build_dynamic_join_keyboard(user_id, episode_id=None):
 def deliver_episode_link(chat_id, user_id, target_episode_id):
     uid_clean = str(user_id).strip()
     ep_clean = str(target_episode_id).strip()
-    is_premium = check_user_anime_access(uid_clean, ep_clean)
-    if is_premium:
+    has_ad_free_access = check_user_anime_access(uid_clean, ep_clean)
+
+    if has_ad_free_access:
         try:
             api_url = f"{WEB_APP_DOMAIN}/api/get-watch-token?episodeId={ep_clean}&userId={uid_clean}"
             resp = requests.get(api_url, timeout=15)
@@ -708,7 +717,7 @@ def webhook(subpath=''):
                         pass
                 return jsonify({"status": "ok"}), 200
 
-            if u_id not in ADMIN_IDS:
+            if not is_admin_user(u_id):
                 answer_callback(cq["id"], "Sirf Owner aur Admin hi iska use kar sakte hain.", show_alert=True)
                 return jsonify({"status": "ok"}), 200
 
@@ -860,7 +869,7 @@ def webhook(subpath=''):
             parts = full_text.split()
             cmd_token = parts[0].split("@")[0].lower() if parts else ""
 
-            if cmd_token in ADMIN_ONLY_COMMANDS and user_id not in ADMIN_IDS:
+            if cmd_token in ADMIN_ONLY_COMMANDS and not is_admin_user(user_id):
                 send_telegram_message(chat_id, "❌ Yeh command sirf Owner aur Admin hi use kar sakte hain!")
                 return jsonify({"status": "ok"}), 200
 
