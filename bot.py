@@ -7,7 +7,7 @@ from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8934334004:AAESWVI3LqraM8eztb9tJldPOkzXGn0tI2c")
 WEB_APP_DOMAIN = os.getenv("WEB_APP_DOMAIN", "https://kitsu-watch-zk.vercel.app").rstrip("/")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "Kitsu_zk_bot")
 BUY_PREMIUM_URL = os.getenv("BUY_PREMIUM_URL", "https://t.me/zk_studio_owner")
@@ -48,8 +48,8 @@ ADMIN_ONLY_COMMANDS = (
     "/flagleak",
 )
 
-SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SUPABASE_KEY = os.environ["SUPABASE_KEY"]
+SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co").rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "sb_publishable_tZxPCR45AXkjm73Fq81YAQ_VHEsGZVJ")
 
 USER_LIST_CACHE = {}
 USER_SUBS_CACHE = {}
@@ -587,7 +587,24 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
         try:
             api_url = f"{WEB_APP_DOMAIN}/api/get-watch-token?episodeId={ep_clean}&userId={uid_clean}"
             resp = requests.get(api_url, timeout=15)
-            res = resp.json()
+
+            raw_text = (resp.text or "").strip()
+            if not raw_text:
+                send_telegram_message(
+                    chat_id,
+                    f"❌ Watch token server ne khali response diya (HTTP `{resp.status_code}`)."
+                )
+                return
+
+            try:
+                res = resp.json()
+            except ValueError:
+                snippet = raw_text[:180].replace("`", "'")
+                send_telegram_message(
+                    chat_id,
+                    f"❌ Watch token server ne JSON ke bajay non-JSON diya (HTTP `{resp.status_code}`):\n`{snippet}`"
+                )
+                return
 
             if resp.ok and res.get("success") and res.get("token"):
                 token = res.get("token")
