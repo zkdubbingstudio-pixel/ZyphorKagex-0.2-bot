@@ -7,25 +7,28 @@ from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8934334004:AAESWVI3LqraM8eztb9tJldPOkzXGn0tI2c")
-WEB_APP_DOMAIN = os.getenv("WEB_APP_DOMAIN", "https://kitsu-watch-zk.vercel.app")
-BOT_USERNAME = "Kitsu_zk_bot"
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+WEB_APP_DOMAIN = os.getenv("WEB_APP_DOMAIN", "https://kitsu-watch-zk.vercel.app").rstrip("/")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "Kitsu_zk_bot")
+BUY_PREMIUM_URL = os.getenv("BUY_PREMIUM_URL", "https://t.me/zk_studio_owner")
+DEFAULT_AD_LINK = os.getenv("DEFAULT_AD_LINK", "https://shrinkme.click/default")
 
 POSTER_URL = os.getenv(
     "POSTER_URL",
     "https://i.ibb.co/FbBPKwB1/photo-2026-11-20-04-31-24-7710106632994160668.jpg"
 )
 
-CHANNEL_1_ID = "@zk_dubbing_studio"
-CHANNEL_1_URL = "https://t.me/zk_dubbing_studio"
+CHANNEL_1_ID = os.getenv("CHANNEL_1_ID", "@zk_dubbing_studio")
+CHANNEL_1_URL = os.getenv("CHANNEL_1_URL", "https://t.me/zk_dubbing_studio")
 
-CHANNEL_2_ID = "@IntheClearMoonlitDuskhindidub"
-CHANNEL_2_URL = "https://t.me/IntheClearMoonlitDuskhindidub"
+CHANNEL_2_ID = os.getenv("CHANNEL_2_ID", "@IntheClearMoonlitDuskhindidub")
+CHANNEL_2_URL = os.getenv("CHANNEL_2_URL", "https://t.me/IntheClearMoonlitDuskhindidub")
 
-CHANNEL_3_ID = -1003927801868
-CHANNEL_3_URL = "https://t.me/+H3TykxfXuwdlODNl"
+CHANNEL_3_ID = int(os.getenv("CHANNEL_3_ID", "-1003927801868"))
+CHANNEL_3_URL = os.getenv("CHANNEL_3_URL", "https://t.me/+H3TykxfXuwdlODNl")
 
-ADMIN_IDS = [6144546817, 8528056660]
+_raw_admins = os.getenv("ADMIN_IDS", "6144546817,8528056660")
+ADMIN_IDS = [int(x.strip()) for x in _raw_admins.split(",") if x.strip().isdigit()]
 
 ADMIN_ONLY_COMMANDS = (
     "/ban",
@@ -45,8 +48,8 @@ ADMIN_ONLY_COMMANDS = (
     "/flagleak",
 )
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "sb_publishable_tZxPCR45AXkjm73Fq81YAQ_VHEsGZVJ")
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 
 USER_LIST_CACHE = {}
 USER_SUBS_CACHE = {}
@@ -612,7 +615,7 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
         except Exception as e:
             send_telegram_message(chat_id, f"❌ Server connection error: `{str(e)}`")
     else:
-        episode_ad_link = "https://shrinkme.click/default"
+        episode_ad_link = DEFAULT_AD_LINK
         try:
             ep_query_res = requests.get(
                 f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{ep_clean}&select=ad_link",
@@ -637,7 +640,7 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
                 [
                     {
                         "text": "💎 Buy Premium (Remove Ads)",
-                        "url": "https://t.me/zk_studio_owner"
+                        "url": BUY_PREMIUM_URL
                     }
                 ]
             ]
