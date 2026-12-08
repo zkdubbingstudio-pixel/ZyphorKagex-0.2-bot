@@ -1,9 +1,14 @@
 import os
 import uuid
+import hmac
+import hashlib
+import base64
+import json as pyjson
+import urllib.parse
 import requests
 import threading
 from datetime import datetime, timedelta, timezone
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, redirect
 
 app = Flask(__name__)
 
@@ -12,6 +17,19 @@ WEB_APP_DOMAIN = os.getenv("WEB_APP_DOMAIN", "https://kitsu-watch-zk.vercel.app"
 BOT_USERNAME = os.getenv("BOT_USERNAME", "Kitsu_zk_bot")
 BUY_PREMIUM_URL = os.getenv("BUY_PREMIUM_URL", "https://t.me/zk_studio_owner")
 DEFAULT_AD_LINK = os.getenv("DEFAULT_AD_LINK", "https://shrinkme.click/default")
+
+# Link Protection & Shortener Config
+PROTECT_GATEWAY_URL = os.getenv("PROTECT_GATEWAY_URL", "https://zk-protect-link.netlify.app").rstrip("/")
+PROTECT_WAIT_SECONDS = int(os.getenv("PROTECT_WAIT_SECONDS", "135"))  # 2 min 15 sec
+UNLOCKED_LINK_TTL_SEC = int(os.getenv("UNLOCKED_LINK_TTL_SEC", "30"))  # 30s expiry after unlock
+PROTECT_PASS_TTL_SEC = int(os.getenv("PROTECT_PASS_TTL_SEC", "1200"))  # 20 min page pass validity
+LINK_SIGN_SECRET = os.getenv(
+    "LINK_SIGN_SECRET",
+    hashlib.sha256(f"{BOT_TOKEN}:zk-protect".encode("utf-8")).hexdigest()
+).encode("utf-8")
+
+SHORTENER_API_URL = os.getenv("SHORTENER_API_URL", "https://shrinkme.click/api").strip()
+SHORTENER_API_KEY = os.getenv("SHORTENER_API_KEY", "").strip()
 
 POSTER_URL = os.getenv(
     "POSTER_URL",
@@ -46,6 +64,8 @@ ADMIN_ONLY_COMMANDS = (
     "/debugaccess",
     "/leakcheck",
     "/flagleak",
+    "/protectchannel",
+    "/shortprotect",
 )
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "https://knefbynsdhgjuhlklyvu.supabase.co").rstrip("/")
@@ -280,6 +300,81 @@ def answer_callback(callback_id, text="", show_alert=False):
         )
     except Exception as e:
         print(f"Answer callback error: {e}")
+
+
+# --- Link Protection & Shortener Helpers ---
+def sign_protect_payload(payload_str: str) -> str:
+    return hmac.new(LINK_SIGN_SECRET, payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def encode_b64url(obj: dict) -> str:
+    raw = pyjson.dumps(obj, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_b64url(b64_str: str) -> dict:
+    pad = "=" * ((4 - len(b64_str) % 4) % 4)
+    raw = base64.urlsafe_b64decode((b64_str + pad).encode("ascii"))
+    return pyjson.loads(raw.decode("utf-8"))
+
+
+def create_protected_gateway_link(target_url: str, wait_sec: int = PROTECT_WAIT_SECONDS) -> str:
+    now_utc = datetime.now(timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    ready_at_ms = now_ms + int(wait_sec) * 1000
+    expires_at_ms = now_ms + PROTECT_PASS_TTL_SEC * 1000
+    nonce = uuid.uuid4().hex[:24]
+
+    raw_body = f"{nonce}.{ready_at_ms}.{expires_at_ms}"
+    sig = sign_protect_payload(raw_body)
+    token = f"{raw_body}.{sig}"
+
+    payload = {
+        "token": token,
+        "target_url": target_url,
+        "min_wait_seconds": int(wait_sec),
+        "ready_at": datetime.fromtimestamp(ready_at_ms / 1000, tz=timezone.utc).isoformat(),
+        "expires_at": datetime.fromtimestamp(expires_at_ms / 1000, tz=timezone.utc).isoformat(),
+        "used": False,
+    }
+
+    headers = sb_headers(True)
+    headers["Prefer"] = "return=minimal"
+    resp = requests.post(
+        f"{SUPABASE_URL}/rest/v1/protected_links",
+        json=payload,
+        headers=headers,
+        timeout=8,
+    )
+    if resp.status_code not in [200, 201, 204]:
+        raise RuntimeError(f"Supabase insert failed ({resp.status_code}): {resp.text[:250]}")
+
+    return f"{PROTECT_GATEWAY_URL}/?token={urllib.parse.quote(token, safe='')}"
+
+
+def shorten_with_configured_api(long_url: str) -> str:
+    if not SHORTENER_API_URL or not SHORTENER_API_KEY:
+        raise RuntimeError("SHORTENER_API_URL ya SHORTENER_API_KEY env set nahi hai.")
+
+    resp = requests.get(
+        SHORTENER_API_URL,
+        params={"api": SHORTENER_API_KEY, "url": long_url},
+        timeout=12,
+    )
+    raw = (resp.text or "").strip()
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            short_u = data.get("shortenedUrl") or data.get("short_url") or data.get("url") or data.get("dest")
+            if short_u:
+                return str(short_u).strip()
+    except Exception:
+        pass
+
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw.splitlines()[0].strip()
+
+    raise RuntimeError(f"Shortener response invalid: {raw[:180]}")
 
 
 def save_broadcast_delivery(batch_id, target_chat_id, delivered_msg_id):
@@ -671,6 +766,154 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
         send_telegram_message(chat_id, msg_text, reply_markup=keyboard)
 
 
+# --- Link Protection Gateway API Endpoints ---
+@app.route("/api/protect/status", methods=["GET", "OPTIONS"])
+def protect_status():
+    if request.method == "OPTIONS":
+        return ("", 204, {
+            "Access-Control-Allow-Origin": PROTECT_GATEWAY_URL,
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+        })
+
+    cors_headers = {"Access-Control-Allow-Origin": PROTECT_GATEWAY_URL}
+    token = (request.args.get("token") or "").strip()
+    if not token:
+        return jsonify({"success": False, "message": "Token missing hai."}), 400, cors_headers
+
+    parts = token.split(".")
+    if len(parts) != 4:
+        return jsonify({"success": False, "message": "Invalid token format."}), 403, cors_headers
+
+    nonce, ready_s, exp_s, sig = parts
+    if sign_protect_payload(f"{nonce}.{ready_s}.{exp_s}") != sig:
+        return jsonify({"success": False, "message": "Tampered token blocked."}), 403, cors_headers
+
+    rows = requests.get(
+        f"{SUPABASE_URL}/rest/v1/protected_links?token=eq.{urllib.parse.quote(token, safe='')}&select=*",
+        headers=sb_headers(),
+        timeout=6,
+    ).json()
+    if not isinstance(rows, list) or not rows:
+        return jsonify({"success": False, "message": "Protected link nahi mila."}), 404, cors_headers
+
+    row = rows[0]
+    ready_dt = parse_naive_utc(row.get("ready_at"))
+    exp_dt = parse_naive_utc(row.get("expires_at"))
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    if row.get("used"):
+        return jsonify({"success": False, "message": "Yeh link pehle hi use ho chuka hai."}), 400, cors_headers
+    if exp_dt and now_naive > exp_dt:
+        return jsonify({"success": False, "message": "Yeh link expire ho chuka hai."}), 400, cors_headers
+
+    rem_sec = max(0, int(((ready_dt - now_naive).total_seconds()) + 0.999)) if ready_dt else 0
+    return jsonify({
+        "success": True,
+        "remainingSeconds": rem_sec,
+        "canUnlock": rem_sec <= 0,
+    }), 200, cors_headers
+
+
+@app.route("/api/protect/unlock", methods=["POST", "OPTIONS"])
+def protect_unlock():
+    if request.method == "OPTIONS":
+        return ("", 204, {
+            "Access-Control-Allow-Origin": PROTECT_GATEWAY_URL,
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+        })
+
+    cors_headers = {"Access-Control-Allow-Origin": PROTECT_GATEWAY_URL}
+    body = request.get_json(silent=True) or {}
+    token = (body.get("token") or "").strip()
+    if not token:
+        return jsonify({"success": False, "message": "Token missing hai."}), 400, cors_headers
+
+    rows = requests.get(
+        f"{SUPABASE_URL}/rest/v1/protected_links?token=eq.{urllib.parse.quote(token, safe='')}&select=*",
+        headers=sb_headers(),
+        timeout=6,
+    ).json()
+    if not isinstance(rows, list) or not rows:
+        return jsonify({"success": False, "message": "Link record nahi mila."}), 404, cors_headers
+
+    row = rows[0]
+    now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
+    ready_dt = parse_naive_utc(row.get("ready_at"))
+    exp_dt = parse_naive_utc(row.get("expires_at"))
+
+    if row.get("used"):
+        return jsonify({"success": False, "message": "Link already use ho chuka hai!"}), 400, cors_headers
+    if exp_dt and now_naive > exp_dt:
+        return jsonify({"success": False, "message": "Link expire ho chuka hai!"}), 400, cors_headers
+
+    if ready_dt and now_naive < ready_dt:
+        left_sec = max(1, int(((ready_dt - now_naive).total_seconds()) + 0.999))
+        for adm in ADMIN_IDS:
+            send_telegram_message(
+                adm,
+                f"🚨 **Bypass Attempt Blocked!**\n⏳ Remaining wait: `{left_sec}s` (Required: `{PROTECT_WAIT_SECONDS}s`)",
+                track_for_delete=False,
+            )
+        return jsonify({
+            "success": False,
+            "message": f"Bypass detected! 2 min 15 sec se pehle link nahi milega ({left_sec}s baaki).",
+        }), 429, cors_headers
+
+    patch_headers = sb_headers(True)
+    patch_headers["Prefer"] = "return=representation"
+    patch_resp = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/protected_links?token=eq.{urllib.parse.quote(token, safe='')}&used=eq.false",
+        json={"used": True},
+        headers=patch_headers,
+        timeout=6,
+    )
+    updated = patch_resp.json() if patch_resp.ok else []
+    if not patch_resp.ok or not isinstance(updated, list) or not updated:
+        return jsonify({"success": False, "message": "Link abhi consume ho chuka hai."}), 400, cors_headers
+
+    go_exp_ms = int(now_utc.timestamp() * 1000) + UNLOCKED_LINK_TTL_SEC * 1000
+    payload_b64 = encode_b64url({"u": row.get("target_url"), "exp": go_exp_ms})
+    sig = sign_protect_payload(payload_b64)
+    go_token = f"{payload_b64}.{sig}"
+
+    base_host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
+    short_valid_url = f"{proto}://{base_host}/api/protect/go?t={urllib.parse.quote(go_token, safe='')}"
+
+    return jsonify({
+        "success": True,
+        "targetUrl": short_valid_url,
+        "expiresInSeconds": UNLOCKED_LINK_TTL_SEC,
+    }), 200, cors_headers
+
+
+@app.route("/api/protect/go", methods=["GET"])
+def protect_go():
+    t = (request.args.get("t") or "").strip()
+    if "." not in t:
+        return "Invalid link.", 403
+    payload_b64, sig = t.split(".", 1)
+    if not payload_b64 or not sig or sign_protect_payload(payload_b64) != sig:
+        return "Tampered or invalid link.", 403
+
+    try:
+        data = decode_b64url(payload_b64)
+    except Exception:
+        return "Corrupt link.", 400
+
+    target_u = str(data.get("u") or "").strip()
+    exp_ms = int(data.get("exp") or 0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    if not target_u or now_ms > exp_ms:
+        return "Link expired! (30 seconds time limit khatam ho gaya).", 410
+
+    return redirect(target_u, code=302)
+
+
 @app.route('/', methods=['GET'])
 def home():
     cleanup_expired_messages()
@@ -891,6 +1134,65 @@ def webhook(subpath=''):
 
             if cmd_token in ADMIN_ONLY_COMMANDS and not is_admin_user(user_id):
                 send_telegram_message(chat_id, "❌ Yeh command sirf Owner aur Admin hi use kar sakte hain!")
+                return jsonify({"status": "ok"}), 200
+
+            if cmd_token == "/protectchannel":
+                if len(parts) < 2:
+                    send_telegram_message(
+                        chat_id,
+                        "⚠️ Use: `/protectchannel <channel_ya_target_url>`\n"
+                        "Example: `/protectchannel https://t.me/+H3TykxfXuwdlODNl`",
+                        track_for_delete=False,
+                    )
+                    return jsonify({"status": "ok"}), 200
+
+                target_link = parts[1].strip()
+                if not (target_link.startswith("https://") or target_link.startswith("http://")):
+                    send_telegram_message(chat_id, "❌ Valid `http://` ya `https://` link bhejo.", track_for_delete=False)
+                    return jsonify({"status": "ok"}), 200
+
+                try:
+                    p_url = create_protected_gateway_link(target_link, wait_sec=PROTECT_WAIT_SECONDS)
+                    send_telegram_message(
+                        chat_id,
+                        f"🛡️ **Protected Channel Link Ready!**\n\n"
+                        f"• **Gateway Link:** `{p_url}`\n"
+                        f"• **Min Wait:** `2 min 15 sec`\n"
+                        f"• **Unlock Expiry:** `30 seconds`",
+                        track_for_delete=False,
+                    )
+                except Exception as e:
+                    send_telegram_message(chat_id, f"❌ Error: `{str(e)[:250]}`", track_for_delete=False)
+                return jsonify({"status": "ok"}), 200
+
+            if cmd_token == "/shortprotect":
+                if len(parts) < 2:
+                    send_telegram_message(
+                        chat_id,
+                        "⚠️ Use: `/shortprotect <target_url>`\n"
+                        "Example: `/shortprotect https://t.me/+H3TykxfXuwdlODNl`",
+                        track_for_delete=False,
+                    )
+                    return jsonify({"status": "ok"}), 200
+
+                target_link = parts[1].strip()
+                if not (target_link.startswith("https://") or target_link.startswith("http://")):
+                    send_telegram_message(chat_id, "❌ Valid `http://` ya `https://` link bhejo.", track_for_delete=False)
+                    return jsonify({"status": "ok"}), 200
+
+                try:
+                    p_url = create_protected_gateway_link(target_link, wait_sec=PROTECT_WAIT_SECONDS)
+                    short_url = shorten_with_configured_api(p_url)
+                    send_telegram_message(
+                        chat_id,
+                        f"🔗 **Short + Protected Link Ready!**\n\n"
+                        f"• **Short Link:** `{short_url}`\n"
+                        f"• **Protected Gateway:** `{p_url}`\n"
+                        f"• **Min Wait:** `2 min 15 sec` | **Link Expiry:** `30s`",
+                        track_for_delete=False,
+                    )
+                except Exception as e:
+                    send_telegram_message(chat_id, f"❌ Error: `{str(e)[:250]}`", track_for_delete=False)
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/flagleak":
@@ -1403,52 +1705,29 @@ def webhook(subpath=''):
                     sub = full_text.split("start=")[1]
                     target_episode_id = sub.split()[0].split("&")[0]
                 except Exception:
-                    pass
-            elif len(parts) > 1 and cmd_token == "/start" and parts[1].startswith("ep_"):
-                target_episode_id = parts[1]
-            else:
-                for part in parts:
-                    if "ep_" in part:
-                        idx = part.find("ep_")
-                        candidate = part[idx:]
-                        clean_id = "".join([c for c in candidate if c.isalnum() or c == '_'])
-                        if clean_id.startswith("ep_"):
-                            target_episode_id = clean_id
-                            break
+                    target_episode_id = None
+            elif cmd_token == "/start" and len(parts) > 1 and parts[1].strip().startswith("ep_"):
+                target_episode_id = parts[1].strip()
+
+            missing_channels = get_missing_channels(user_id)
+            if missing_channels:
+                join_caption = (
+                    f"👋 **Welcome to ZK Dubbing Studio, {first_name}!**\n\n"
+                    "Bot aur episodes ka access paane ke liye pehle neeche diye gaye channels join karein:"
+                )
+                send_telegram_photo(
+                    chat_id,
+                    POSTER_URL,
+                    join_caption,
+                    reply_markup=build_dynamic_join_keyboard(user_id, target_episode_id)
+                )
+                return jsonify({"status": "ok"}), 200
 
             if target_episode_id:
-                missing = get_missing_channels(user_id)
-                if missing:
-                    join_caption = (
-                        f"👋 **Welcome to ZK Dubbing Studio, {first_name}!**\n\n"
-                        "Episode link unlock karne ke liye pehle neeche diye gaye channels join karein:"
-                    )
-                    send_telegram_photo(
-                        chat_id,
-                        POSTER_URL,
-                        join_caption,
-                        reply_markup=build_dynamic_join_keyboard(user_id, target_episode_id)
-                    )
-                    return jsonify({"status": "ok"}), 200
-
                 deliver_episode_link(chat_id, user_id, target_episode_id)
                 return jsonify({"status": "ok"}), 200
 
             if cmd_token == "/start":
-                missing = get_missing_channels(user_id)
-                if missing:
-                    join_caption = (
-                        f"👋 **Welcome to ZK Dubbing Studio, {first_name}!**\n\n"
-                        "Aage badhne ke liye neeche diye gaye channels join karein:"
-                    )
-                    send_telegram_photo(
-                        chat_id,
-                        POSTER_URL,
-                        join_caption,
-                        reply_markup=build_dynamic_join_keyboard(user_id)
-                    )
-                    return jsonify({"status": "ok"}), 200
-
                 welcome_caption = (
                     f"👋 **Welcome to ZK Dubbing Studio, {first_name}!**\n\n"
                     "@zk\\_dubbing\\_studio — is channel par hamare jitne anime dub kiye hain, "
@@ -1456,11 +1735,7 @@ def webhook(subpath=''):
                 )
                 send_telegram_photo(chat_id, POSTER_URL, welcome_caption)
 
+        return jsonify({"status": "ok"}), 200
     except Exception as e:
         print(f"Webhook error: {e}")
-
-    return jsonify({"status": "ok"}), 200
-
-
-if __name__ == "__main__":
-    app.run(port=5000)
+        return jsonify({"status": "ok"}), 200
