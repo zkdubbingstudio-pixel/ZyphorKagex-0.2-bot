@@ -347,7 +347,6 @@ def _shorten_url_via_api(long_url: str) -> str:
 
 
 def _create_telegram_one_member_invite(target_val: str, expire_sec: int):
-    """Agar target_val channel ID (-100...) ya @username hai toh 1-member + 30s invite link banata hai."""
     chat_target = None
     if target_val.lstrip("-").isdigit() and target_val.startswith("-100"):
         chat_target = int(target_val)
@@ -418,7 +417,6 @@ def start_shortener_verify_for_user(chat_id, user_obj: dict, camp_id: str):
         send_telegram_message(chat_id, "❌ Yeh campaign link invalid ya expire ho chuka hai.")
         return
 
-    # Agar user pehle se bypassed hai toh link nahi milega
     q_uid = urllib.parse.quote(uid, safe="")
     q_camp = urllib.parse.quote(camp_id, safe="")
     prev_rows = requests.get(
@@ -426,33 +424,38 @@ def start_shortener_verify_for_user(chat_id, user_obj: dict, camp_id: str):
         headers=sb_headers(),
         timeout=6,
     ).json()
+
+    active_pending_tok = None
     if isinstance(prev_rows, list):
         for pr in prev_rows:
             if pr.get("status") == "bypassed":
                 send_telegram_message(chat_id, "🚫 Aapka bypass detect ho chuka hai. Aapko link nahi milega.")
                 return
+            if pr.get("status") == "pending" and not active_pending_tok:
+                active_pending_tok = str(pr.get("channel_token") or "").strip()
 
-    now_utc = _now_utc()
-    tok = uuid.uuid4().hex[:20]
-    pass_id = f"tok_{tok}"
-
-    row = {
-        "pass_id": pass_id,
-        "campaign_id": camp_id,
-        "target_channel_url": target_val,
-        "user_id": uid,
-        "username": uhandle,
-        "verify_ready_at": now_utc.isoformat(),  # started_at timestamp
-        "status": "pending",
-        "channel_token": tok,
-        "channel_expires_at": None,
-    }
-    h = sb_headers(True)
-    h["Prefer"] = "return=minimal"
-    r = requests.post(f"{SUPABASE_URL}/rest/v1/one_time_passes", json=row, headers=h, timeout=6)
-    if r.status_code not in (200, 201, 204):
-        send_telegram_message(chat_id, f"❌ Token error: `{r.text[:180]}`")
-        return
+    if active_pending_tok:
+        tok = active_pending_tok
+    else:
+        now_utc = _now_utc()
+        tok = uuid.uuid4().hex[:20]
+        row = {
+            "pass_id": f"tok_{tok}",
+            "campaign_id": camp_id,
+            "target_channel_url": target_val,
+            "user_id": uid,
+            "username": uhandle,
+            "verify_ready_at": now_utc.isoformat(),
+            "status": "pending",
+            "channel_token": tok,
+            "channel_expires_at": None,
+        }
+        h = sb_headers(True)
+        h["Prefer"] = "return=minimal"
+        r = requests.post(f"{SUPABASE_URL}/rest/v1/one_time_passes", json=row, headers=h, timeout=6)
+        if r.status_code not in (200, 201, 204):
+            send_telegram_message(chat_id, f"❌ Token error: `{r.text[:180]}`")
+            return
 
     callback_deeplink = f"https://t.me/{BOT_USERNAME}?start=verify_{tok}"
     short_verify_url = _shorten_url_via_api(callback_deeplink)
@@ -492,7 +495,6 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
     started_dt = parse_naive_utc(row.get("verify_ready_at"))
     elapsed_s = int((_now_naive() - started_dt).total_seconds()) if started_dt else 0
 
-    # Kisi aur user ka token use karne ki koshish = bypass
     if owner_uid and owner_uid != uid:
         requests.patch(
             f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}",
@@ -512,7 +514,6 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
         send_telegram_message(chat_id, "⚠️ Yeh verification link pehle hi use ho chuka hai.")
         return
 
-    # 120s (2 min) ke andar wapas aa gaya = bypass
     if elapsed_s < PASS_WAIT_SECONDS:
         requests.patch(
             f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}",
@@ -527,11 +528,9 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
         )
         return
 
-    # 120s ke baad aaya -> 1-time / 30s channel link issue karo
     target_val = str(row.get("target_channel_url") or "").strip()
     ch_exp_dt = _now_utc() + timedelta(seconds=CHANNEL_LINK_EXPIRY_SECONDS)
 
-    # Atomic consume taaki dobara same token se link na bane
     patch_h = sb_headers(True)
     patch_h["Prefer"] = "return=representation"
     upd = requests.patch(
@@ -549,7 +548,6 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
         send_telegram_message(chat_id, "⚠️ Yeh token already claim ho chuka hai.")
         return
 
-    # Agar channel ID (-100...) ya @username hai toh real 1-member + 30s invite link banao, warna /go-channel/<tok>
     tg_invite = _create_telegram_one_member_invite(target_val, CHANNEL_LINK_EXPIRY_SECONDS)
     if tg_invite:
         final_btn_url = tg_invite
@@ -1771,14 +1769,8 @@ def webhook(subpath=''):
                 send_telegram_message(chat_id, "✅ Aapki report admin tak bhej di gayi hai. Dhanyawad!")
                 return jsonify({"status": "ok"}), 200
 
-            # 1) Main channel link: ?start=ch_<camp_id>
             start_arg = ""
-            if "start=" in full_text:
-                try:
-                    start_arg = full_text.split("start=", 1)[1].split()[0].split("&")[0].strip()
-                except Exception:
-                    start_arg = ""
-            elif cmd_token == "/start" and len(parts) > 1:
+            if cmd_token == "/start" and len(parts) > 1:
                 start_arg = parts[1].strip()
 
             if start_arg.startswith("ch_"):
@@ -1786,7 +1778,6 @@ def webhook(subpath=''):
                 start_shortener_verify_for_user(chat_id, msg.get("from", {}), camp_id)
                 return jsonify({"status": "ok"}), 200
 
-            # 2) Shortener return callback: ?start=verify_<tok>
             if start_arg.startswith("verify_"):
                 tok = start_arg[7:].strip()
                 complete_shortener_verify_for_user(chat_id, msg.get("from", {}), tok)
