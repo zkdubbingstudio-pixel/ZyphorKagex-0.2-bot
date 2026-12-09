@@ -1,15 +1,10 @@
 import os
 import uuid
-import hmac
-import hashlib
-import base64
-import secrets
-import json as pyjson
 import urllib.parse
 import requests
 import threading
 from datetime import datetime, timedelta, timezone
-from flask import Flask, request, jsonify, redirect, make_response
+from flask import Flask, request, jsonify, redirect
 
 app = Flask(__name__)
 
@@ -19,14 +14,9 @@ BOT_USERNAME = os.getenv("BOT_USERNAME", "Kitsu_zk_bot")
 BUY_PREMIUM_URL = os.getenv("BUY_PREMIUM_URL", "https://t.me/zk_studio_owner")
 DEFAULT_AD_LINK = os.getenv("DEFAULT_AD_LINK", "https://shrinkme.click/default")
 
-# Pass & Shortener Config
-PASS_VERIFY_SECONDS = int(os.getenv("PASS_VERIFY_SECONDS", "120"))             # 2 min ke andar aane par link nahi milega
-CHANNEL_LINK_EXPIRY_SECONDS = int(os.getenv("CHANNEL_LINK_EXPIRY_SECONDS", "30"))  # 30s baad link expire / ban
-
-LINK_SIGN_SECRET = os.getenv(
-    "LINK_SIGN_SECRET",
-    hashlib.sha256(f"{BOT_TOKEN}:zk-protect".encode("utf-8")).hexdigest()
-).encode("utf-8")
+# Anti-Bypass & Invite Config
+PASS_WAIT_SECONDS = int(os.getenv("PASS_WAIT_SECONDS", "120"))                 # 2 min (120s) se pehle aaya = bypass
+CHANNEL_LINK_EXPIRY_SECONDS = int(os.getenv("CHANNEL_LINK_EXPIRY_SECONDS", "30"))  # 30s mein expire
 
 SHORTENER_API_URL = os.getenv("SHORTENER_API_URL", "https://shrinkme.io/api").strip()
 SHORTENER_API_KEY = os.getenv("SHORTENER_API_KEY", "").strip()
@@ -317,50 +307,82 @@ def answer_callback(callback_id, text="", show_alert=False):
         print(f"Answer callback error: {e}")
 
 
-# --- Shortener & One-Time Pass Helpers ---
-def shorten_with_configured_api(long_url: str) -> str:
-    if not SHORTENER_API_URL or not SHORTENER_API_KEY:
-        raise RuntimeError("SHORTENER_API_URL ya SHORTENER_API_KEY env set nahi hai.")
-
-    resp = requests.get(
-        SHORTENER_API_URL,
-        params={"api": SHORTENER_API_KEY, "url": long_url},
-        timeout=12,
-    )
-    raw = (resp.text or "").strip()
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            short_u = data.get("shortenedUrl") or data.get("short_url") or data.get("url") or data.get("dest")
-            if short_u:
-                return str(short_u).strip()
-    except Exception:
-        pass
-
-    if raw.startswith("http://") or raw.startswith("https://"):
-        return raw.splitlines()[0].strip()
-
-    raise RuntimeError(f"Shortener response invalid: {raw[:180]}")
-
-
-def _notify_bypass_to_admins(uid: str, uhandle: str, reason: str, pass_id: str):
+# --- Anti-Bypass Campaign, Shortener & 1-Member / 30s Link Helpers ---
+def _notify_bypass_to_admins(uid: str, uhandle: str, elapsed_s: int, reason: str, camp_id: str):
     alert_text = (
-        "🚨 **Bypass Attempt Detected!**\n\n"
+        "🚨 **Bypass Detected!**\n\n"
         f"• **User ID:** `{uid}`\n"
         f"• **Username:** {uhandle}\n"
-        f"• **Pass ID:** `{pass_id}`\n"
+        f"• **Elapsed Time:** `{elapsed_s}s` (Min Required: `{PASS_WAIT_SECONDS}s`)\n"
+        f"• **Campaign:** `{camp_id}`\n"
         f"• **Reason:** {reason}"
     )
     for adm in ADMIN_IDS:
         send_telegram_message(adm, alert_text, track_for_delete=False)
 
 
-def create_channel_campaign(channel_url: str) -> str:
+def _shorten_url_via_api(long_url: str) -> str:
+    if not SHORTENER_API_URL or not SHORTENER_API_KEY:
+        return long_url
+    try:
+        r = requests.get(
+            SHORTENER_API_URL,
+            params={"api": SHORTENER_API_KEY, "url": long_url},
+            timeout=10,
+        )
+        raw = (r.text or "").strip()
+        try:
+            data = r.json()
+            if isinstance(data, dict):
+                s_url = data.get("shortenedUrl") or data.get("short_url") or data.get("url")
+                if s_url and str(s_url).startswith("http"):
+                    return str(s_url).strip()
+        except Exception:
+            pass
+        if raw.startswith("http"):
+            return raw.splitlines()[0].strip()
+    except Exception as e:
+        print(f"Shortener API error: {e}")
+    return long_url
+
+
+def _create_telegram_one_member_invite(target_val: str, expire_sec: int):
+    """Agar target_val channel ID (-100...) ya @username hai toh 1-member + 30s invite link banata hai."""
+    chat_target = None
+    if target_val.lstrip("-").isdigit() and target_val.startswith("-100"):
+        chat_target = int(target_val)
+    elif target_val.startswith("@"):
+        chat_target = target_val
+
+    if chat_target is None:
+        return None
+
+    exp_unix = int(_now_utc().timestamp()) + int(expire_sec)
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/createChatInviteLink",
+            json={
+                "chat_id": chat_target,
+                "member_limit": 1,
+                "expire_date": exp_unix,
+            },
+            timeout=6,
+        ).json()
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            inv_link = (res["result"].get("invite_link") or "").strip()
+            if inv_link:
+                return inv_link
+    except Exception as e:
+        print(f"createChatInviteLink error: {e}")
+    return None
+
+
+def create_channel_campaign(target_input: str) -> str:
     camp_id = uuid.uuid4().hex[:10]
     row = {
         "pass_id": f"camp_{camp_id}",
         "campaign_id": camp_id,
-        "target_channel_url": channel_url,
+        "target_channel_url": target_input.strip(),
         "user_id": None,
         "username": None,
         "verify_ready_at": _now_utc().isoformat(),
@@ -388,26 +410,165 @@ def get_campaign_target(camp_id: str) -> str:
     return ""
 
 
-def issue_user_pass(camp_id: str, target_url: str, uid: str, uhandle: str) -> str:
-    pass_id = uuid.uuid4().hex[:18]
-    ready_dt = _now_utc() + timedelta(seconds=PASS_VERIFY_SECONDS)
+def start_shortener_verify_for_user(chat_id, user_obj: dict, camp_id: str):
+    uid = str(user_obj.get("id") or "").strip()
+    uhandle = _format_user_handle(user_obj)
+    target_val = get_campaign_target(camp_id)
+    if not target_val:
+        send_telegram_message(chat_id, "❌ Yeh campaign link invalid ya expire ho chuka hai.")
+        return
+
+    # Agar user pehle se bypassed hai toh link nahi milega
+    q_uid = urllib.parse.quote(uid, safe="")
+    q_camp = urllib.parse.quote(camp_id, safe="")
+    prev_rows = requests.get(
+        f"{SUPABASE_URL}/rest/v1/one_time_passes?campaign_id=eq.{q_camp}&user_id=eq.{q_uid}&order=created_at.desc&limit=5",
+        headers=sb_headers(),
+        timeout=6,
+    ).json()
+    if isinstance(prev_rows, list):
+        for pr in prev_rows:
+            if pr.get("status") == "bypassed":
+                send_telegram_message(chat_id, "🚫 Aapka bypass detect ho chuka hai. Aapko link nahi milega.")
+                return
+
+    now_utc = _now_utc()
+    tok = uuid.uuid4().hex[:20]
+    pass_id = f"tok_{tok}"
+
     row = {
         "pass_id": pass_id,
         "campaign_id": camp_id,
-        "target_channel_url": target_url,
-        "user_id": str(uid),
+        "target_channel_url": target_val,
+        "user_id": uid,
         "username": uhandle,
-        "verify_ready_at": ready_dt.isoformat(),
+        "verify_ready_at": now_utc.isoformat(),  # started_at timestamp
         "status": "pending",
-        "channel_token": None,
+        "channel_token": tok,
         "channel_expires_at": None,
     }
     h = sb_headers(True)
     h["Prefer"] = "return=minimal"
-    r = requests.post(f"{SUPABASE_URL}/rest/v1/one_time_passes", json=row, headers=h, timeout=8)
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/one_time_passes", json=row, headers=h, timeout=6)
     if r.status_code not in (200, 201, 204):
-        raise RuntimeError(f"Pass create error ({r.status_code}): {r.text[:200]}")
-    return pass_id
+        send_telegram_message(chat_id, f"❌ Token error: `{r.text[:180]}`")
+        return
+
+    callback_deeplink = f"https://t.me/{BOT_USERNAME}?start=verify_{tok}"
+    short_verify_url = _shorten_url_via_api(callback_deeplink)
+
+    send_telegram_message(
+        chat_id,
+        f"🔐 **Verification Required ({PASS_WAIT_SECONDS}s / 2 Min)**\n\n"
+        f"• Neeche button se shortener open karein.\n"
+        f"• **{PASS_WAIT_SECONDS} seconds (2 min)** baad wapas aayein.\n"
+        f"• `{PASS_WAIT_SECONDS}s` se pehle aaye toh **bypass** maana jaayega aur link nahi milega.",
+        reply_markup={
+            "inline_keyboard": [
+                [{"text": "🌐 Open Shortener & Verify", "url": short_verify_url}]
+            ]
+        },
+    )
+
+
+def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
+    uid = str(user_obj.get("id") or "").strip()
+    uhandle = _format_user_handle(user_obj)
+    q_tok = urllib.parse.quote(tok, safe="")
+
+    rows = requests.get(
+        f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}&select=*",
+        headers=sb_headers(),
+        timeout=6,
+    ).json()
+    if not isinstance(rows, list) or not rows:
+        send_telegram_message(chat_id, "❌ Invalid ya expire verification token.")
+        return
+
+    row = rows[0]
+    camp_id = str(row.get("campaign_id") or "")
+    owner_uid = str(row.get("user_id") or "")
+    status = str(row.get("status") or "")
+    started_dt = parse_naive_utc(row.get("verify_ready_at"))
+    elapsed_s = int((_now_naive() - started_dt).total_seconds()) if started_dt else 0
+
+    # Kisi aur user ka token use karne ki koshish = bypass
+    if owner_uid and owner_uid != uid:
+        requests.patch(
+            f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}",
+            json={"status": "bypassed"},
+            headers=sb_headers(True),
+            timeout=5,
+        )
+        _notify_bypass_to_admins(uid, uhandle, elapsed_s, "Foreign/shared token bypass attempt", camp_id)
+        send_telegram_message(chat_id, "🚫 Bypass attempt detected! Aapko link nahi milega.")
+        return
+
+    if status == "bypassed":
+        send_telegram_message(chat_id, "🚫 Aapka bypass pehle hi detect ho chuka hai. Link nahi milega.")
+        return
+
+    if status != "pending":
+        send_telegram_message(chat_id, "⚠️ Yeh verification link pehle hi use ho chuka hai.")
+        return
+
+    # 120s (2 min) ke andar wapas aa gaya = bypass
+    if elapsed_s < PASS_WAIT_SECONDS:
+        requests.patch(
+            f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}",
+            json={"status": "bypassed", "username": uhandle},
+            headers=sb_headers(True),
+            timeout=5,
+        )
+        _notify_bypass_to_admins(uid, uhandle, elapsed_s, f"Returned in {elapsed_s}s (< {PASS_WAIT_SECONDS}s)", camp_id)
+        send_telegram_message(
+            chat_id,
+            f"🚫 **Bypass Detected!** Aap `{elapsed_s}s` mein aaye hain (`{PASS_WAIT_SECONDS}s` / 2 min zaroori tha). Link nahi milega."
+        )
+        return
+
+    # 120s ke baad aaya -> 1-time / 30s channel link issue karo
+    target_val = str(row.get("target_channel_url") or "").strip()
+    ch_exp_dt = _now_utc() + timedelta(seconds=CHANNEL_LINK_EXPIRY_SECONDS)
+
+    # Atomic consume taaki dobara same token se link na bane
+    patch_h = sb_headers(True)
+    patch_h["Prefer"] = "return=representation"
+    upd = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q_tok}&status=eq.pending",
+        json={
+            "status": "issued",
+            "username": uhandle,
+            "channel_expires_at": ch_exp_dt.isoformat(),
+        },
+        headers=patch_h,
+        timeout=6,
+    )
+    updated_rows = upd.json() if upd.ok else []
+    if not upd.ok or not isinstance(updated_rows, list) or not updated_rows:
+        send_telegram_message(chat_id, "⚠️ Yeh token already claim ho chuka hai.")
+        return
+
+    # Agar channel ID (-100...) ya @username hai toh real 1-member + 30s invite link banao, warna /go-channel/<tok>
+    tg_invite = _create_telegram_one_member_invite(target_val, CHANNEL_LINK_EXPIRY_SECONDS)
+    if tg_invite:
+        final_btn_url = tg_invite
+    else:
+        base_host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
+        proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
+        final_btn_url = f"{proto}://{base_host}/go-channel/{tok}"
+
+    send_telegram_message(
+        chat_id,
+        f"✅ **Verification Complete! Channel Link Ready:**\n\n"
+        f"• **1 Baar Use Hoga** aur **`{CHANNEL_LINK_EXPIRY_SECONDS}s` mein expire** ho jaayega.",
+        reply_markup={
+            "inline_keyboard": [
+                [{"text": "🔓 Open Channel Link", "url": final_btn_url}]
+            ]
+        },
+        track_for_delete=False,
+    )
 
 
 def save_broadcast_delivery(batch_id, target_chat_id, delivered_msg_id):
@@ -799,211 +960,14 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
         send_telegram_message(chat_id, msg_text, reply_markup=keyboard)
 
 
-# --- 120s Verify -> Shortener -> 1-Time / 30s Channel Link Endpoints ---
-@app.route("/verify-pass", methods=["GET"])
-def verify_pass_page():
-    pass_id = (request.args.get("pid") or "").strip()
-    if not pass_id:
-        return "Invalid pass.", 400
-
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Verification</title>
-  <style>
-    body {{ background:#0b1120; color:#f8fafc; font-family:Arial,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; }}
-    .box {{ max-width:390px; width:100%; background:#111827; border:1px solid #1f2937; border-radius:14px; padding:22px; text-align:center; }}
-    .cd {{ font-size:28px; font-weight:700; color:#38bdf8; margin:14px 0; }}
-    button {{ width:100%; padding:12px; border:0; border-radius:10px; background:#2563eb; color:#fff; font-size:15px; font-weight:600; cursor:pointer; }}
-    button:disabled {{ background:#334155; cursor:not-allowed; }}
-    .msg {{ margin-top:12px; font-size:13px; color:#f87171; min-height:20px; }}
-  </style>
-</head>
-<body>
-  <div class="box">
-    <h3>Verification Required</h3>
-    <p style="font-size:13px;color:#9ca3af;">2 min ({PASS_VERIFY_SECONDS}s) wait karein, uske baad shortener automatic open hoga.</p>
-    <div id="cd" class="cd">{PASS_VERIFY_SECONDS}s</div>
-    <button id="goBtn" disabled>Wait {PASS_VERIFY_SECONDS}s...</button>
-    <div id="msg" class="msg"></div>
-  </div>
-  <script>
-    const pid = {pyjson.dumps(pass_id)};
-    let left = {PASS_VERIFY_SECONDS};
-    const cdEl = document.getElementById("cd");
-    const btnEl = document.getElementById("goBtn");
-    const msgEl = document.getElementById("msg");
-
-    const iv = setInterval(() => {{
-      left--;
-      if (left > 0) {{
-        cdEl.textContent = left + "s";
-        btnEl.textContent = "Wait " + left + "s...";
-      }} else {{
-        clearInterval(iv);
-        cdEl.textContent = "0s";
-        btnEl.disabled = false;
-        btnEl.textContent = "Continue to Shortener";
-      }}
-    }}, 1000);
-
-    btnEl.addEventListener("click", async () => {{
-      btnEl.disabled = true;
-      btnEl.textContent = "Opening Shortener...";
-      try {{
-        const r = await fetch("/api/pass/complete", {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{ pass_id: pid }})
-        }});
-        const d = await r.json();
-        if (!r.ok || !d.success || !d.shortenerUrl) {{
-          msgEl.textContent = d.message || "Verification failed.";
-          return;
-        }}
-        window.location.replace(d.shortenerUrl);
-      }} catch {{
-        msgEl.textContent = "Network error.";
-        btnEl.disabled = false;
-      }}
-    }});
-  </script>
-</body>
-</html>"""
-    resp = make_response(html, 200)
-    resp.headers["Content-Type"] = "text/html; charset=utf-8"
-    return resp
-
-
-@app.route("/api/pass/complete", methods=["POST"])
-def api_pass_complete():
-    body = request.get_json(silent=True) or {}
-    pass_id = (body.get("pass_id") or "").strip()
-    if not pass_id:
-        return jsonify({"success": False, "message": "Missing pass_id"}), 400
-
-    q = urllib.parse.quote(pass_id, safe="")
-    rows = requests.get(
-        f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}&select=*",
-        headers=sb_headers(),
-        timeout=6,
-    ).json()
-    if not isinstance(rows, list) or not rows:
-        return jsonify({"success": False, "message": "Pass not found"}), 404
-
-    row = rows[0]
-    uid = str(row.get("user_id") or "")
-    uhandle = str(row.get("username") or uid)
-    ready_dt = parse_naive_utc(row.get("verify_ready_at"))
-    now_nv = _now_naive()
-
-    if row.get("status") not in ("pending", "verified"):
-        return jsonify({"success": False, "message": "Pass already used or invalid"}), 400
-
-    if ready_dt and now_nv < ready_dt:
-        left_s = max(1, int((ready_dt - now_nv).total_seconds()))
-        requests.patch(
-            f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}",
-            json={"status": "bypassed"},
-            headers=sb_headers(True),
-            timeout=5,
-        )
-        _notify_bypass_to_admins(uid, uhandle, f"2 min ({PASS_VERIFY_SECONDS}s) se pehle click ({left_s}s early)", pass_id)
-        return jsonify({"success": False, "message": "2 min se pehle link nahi milega! Bypass reported."}), 429
-
-    base_host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
-    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
-    return_url = f"{proto}://{base_host}/api/pass/done?pid={urllib.parse.quote(pass_id, safe='')}"
-
-    if SHORTENER_API_URL and SHORTENER_API_KEY:
-        try:
-            short_dest = shorten_with_configured_api(return_url)
-        except Exception:
-            short_dest = return_url
-    else:
-        short_dest = return_url
-
-    requests.patch(
-        f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}",
-        json={"status": "verified"},
-        headers=sb_headers(True),
-        timeout=5,
-    )
-    return jsonify({"success": True, "shortenerUrl": short_dest}), 200
-
-
-@app.route("/api/pass/done", methods=["GET"])
-def api_pass_done():
-    pass_id = (request.args.get("pid") or "").strip()
-    if not pass_id:
-        return "Invalid pass.", 400
-
-    q = urllib.parse.quote(pass_id, safe="")
-    rows = requests.get(
-        f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}&select=*",
-        headers=sb_headers(),
-        timeout=6,
-    ).json()
-    if not isinstance(rows, list) or not rows:
-        return "Pass not found.", 404
-
-    row = rows[0]
-    uid = str(row.get("user_id") or "")
-    uhandle = str(row.get("username") or uid)
-
-    if row.get("status") != "verified":
-        requests.patch(
-            f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}",
-            json={"status": "bypassed"},
-            headers=sb_headers(True),
-            timeout=5,
-        )
-        _notify_bypass_to_admins(uid, uhandle, "Direct /api/pass/done bypass attempt", pass_id)
-        return "Bypass detected! Admin has been notified.", 403
-
-    ch_token = uuid.uuid4().hex
-    ch_exp_dt = _now_utc() + timedelta(seconds=CHANNEL_LINK_EXPIRY_SECONDS)
-
-    requests.patch(
-        f"{SUPABASE_URL}/rest/v1/one_time_passes?pass_id=eq.{q}",
-        json={
-            "status": "issued",
-            "channel_token": ch_token,
-            "channel_expires_at": ch_exp_dt.isoformat(),
-        },
-        headers=sb_headers(True),
-        timeout=5,
-    )
-
-    base_host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
-    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
-    one_time_btn_url = f"{proto}://{base_host}/go-channel/{ch_token}"
-
-    if uid.lstrip("-").isdigit():
-        send_telegram_message(
-            int(uid),
-            f"✅ **Shortener Complete!**\n\n"
-            f"Neeche button se channel open karein. **Yeh link sirf 1 baar use hoga ya {CHANNEL_LINK_EXPIRY_SECONDS}s mein ban/expire ho jaayega.**",
-            reply_markup={
-                "inline_keyboard": [
-                    [{"text": f"🔓 Open Channel (1-Time / {CHANNEL_LINK_EXPIRY_SECONDS}s)", "url": one_time_btn_url}]
-                ]
-            },
-            track_for_delete=False,
-        )
-
-    return "Complete! Bot ne channel button bhej diya hai. Telegram check karein.", 200
-
-
-@app.route("/go-channel/<ch_token>", methods=["GET"])
-def go_channel_once(ch_token):
-    tok = (ch_token or "").strip()
-    if not tok:
+# --- One-Time / 30s Fallback Channel Redirect Endpoint ---
+@app.route("/go-channel/<tok>", methods=["GET"])
+def go_channel_once(tok):
+    clean_tok = (tok or "").strip()
+    if not clean_tok:
         return "Invalid link.", 400
 
-    q = urllib.parse.quote(tok, safe="")
+    q = urllib.parse.quote(clean_tok, safe="")
     rows = requests.get(
         f"{SUPABASE_URL}/rest/v1/one_time_passes?channel_token=eq.{q}&select=*",
         headers=sb_headers(),
@@ -1021,10 +985,10 @@ def go_channel_once(ch_token):
             headers=sb_headers(True),
             timeout=5,
         )
-        return f"Channel link expire/ban ho chuka hai ({CHANNEL_LINK_EXPIRY_SECONDS}s limit khatam).", 410
+        return f"Channel link expire ho chuka hai ({CHANNEL_LINK_EXPIRY_SECONDS}s limit khatam).", 410
 
     target_url = (row.get("target_channel_url") or "").strip()
-    if not target_url:
+    if not target_url.startswith("http"):
         return "Target link missing.", 400
 
     patch_h = sb_headers(True)
@@ -1268,29 +1232,35 @@ def webhook(subpath=''):
                 if len(parts) < 2:
                     send_telegram_message(
                         chat_id,
-                        "⚠️ Use: `/makechannellink https://t.me/+your_invite_link`",
+                        "⚠️ Use: `/makechannellink <channel_link_ya_id>`\n"
+                        "Example: `/makechannellink https://t.me/+your_invite_link` ya `/makechannellink -1001234567890`",
                         track_for_delete=False,
                     )
                     return jsonify({"status": "ok"}), 200
 
-                ch_url = parts[1].strip()
-                if not (ch_url.startswith("https://") or ch_url.startswith("http://")):
+                target_val = parts[1].strip()
+                valid_target = (
+                    target_val.startswith("https://")
+                    or target_val.startswith("http://")
+                    or target_val.startswith("@")
+                    or (target_val.lstrip("-").isdigit() and target_val.startswith("-100"))
+                )
+                if not valid_target:
                     send_telegram_message(
                         chat_id,
-                        "❌ Valid `http://` ya `https://` channel link bhejo.",
+                        "❌ Valid channel link (`https://...`), `@username`, ya `-100...` ID bhejo.",
                         track_for_delete=False,
                     )
                     return jsonify({"status": "ok"}), 200
 
                 try:
-                    camp_id = create_channel_campaign(ch_url)
-                    link_for_shortener = f"https://t.me/{BOT_USERNAME}?start=pass_{camp_id}"
+                    camp_id = create_channel_campaign(target_val)
+                    share_link = f"https://t.me/{BOT_USERNAME}?start=ch_{camp_id}"
                     send_telegram_message(
                         chat_id,
-                        "✅ **Shortener Mein Daalne Ke Liye Link Ready:**\n"
-                        f"`{link_for_shortener}`\n\n"
-                        "1. Is link ko apne **shortener** mein daalo.\n"
-                        "2. Jo short link mile, use **main channel** mein post karo.",
+                        "✅ **Channel Campaign Link Ready:**\n"
+                        f"`{share_link}`\n\n"
+                        "Is link ko seedha apne **main channel** mein post karein. Bot khud shortener + `120s` bypass check + `1-time / 30s` channel link handle karega.",
                         track_for_delete=False,
                     )
                 except Exception as e:
@@ -1801,51 +1771,30 @@ def webhook(subpath=''):
                 send_telegram_message(chat_id, "✅ Aapki report admin tak bhej di gayi hai. Dhanyawad!")
                 return jsonify({"status": "ok"}), 200
 
-            # Deep-link start=pass_<camp_id>
-            pass_camp_id = None
-            if "start=pass_" in full_text:
+            # 1) Main channel link: ?start=ch_<camp_id>
+            start_arg = ""
+            if "start=" in full_text:
                 try:
-                    pass_camp_id = full_text.split("start=pass_", 1)[1].split()[0].split("&")[0].strip()
+                    start_arg = full_text.split("start=", 1)[1].split()[0].split("&")[0].strip()
                 except Exception:
-                    pass_camp_id = None
-            elif cmd_token == "/start" and len(parts) > 1 and parts[1].strip().startswith("pass_"):
-                pass_camp_id = parts[1].strip().replace("pass_", "", 1)
+                    start_arg = ""
+            elif cmd_token == "/start" and len(parts) > 1:
+                start_arg = parts[1].strip()
 
-            if pass_camp_id:
-                target_ch = get_campaign_target(pass_camp_id)
-                if not target_ch:
-                    send_telegram_message(chat_id, "❌ Yeh link invalid ya expire ho chuka hai.")
-                    return jsonify({"status": "ok"}), 200
+            if start_arg.startswith("ch_"):
+                camp_id = start_arg[3:].strip()
+                start_shortener_verify_for_user(chat_id, msg.get("from", {}), camp_id)
+                return jsonify({"status": "ok"}), 200
 
-                u_obj = msg.get("from", {})
-                u_handle = _format_user_handle(u_obj)
-                pass_id = issue_user_pass(pass_camp_id, target_ch, str(user_id), u_handle)
-
-                base_host = (request.headers.get("X-Forwarded-Host") or request.host or "").strip()
-                proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
-                verify_url = f"{proto}://{base_host}/verify-pass?pid={urllib.parse.quote(pass_id, safe='')}"
-
-                send_telegram_message(
-                    chat_id,
-                    f"🔐 **Verification Link Ready!**\n\n"
-                    f"Neeche button tap karke browser mein **{PASS_VERIFY_SECONDS}s (2 min)** wait karein, uske baad shortener open hoga:",
-                    reply_markup={
-                        "inline_keyboard": [
-                            [{"text": "🌐 Open Verification Link", "url": verify_url}]
-                        ]
-                    },
-                )
+            # 2) Shortener return callback: ?start=verify_<tok>
+            if start_arg.startswith("verify_"):
+                tok = start_arg[7:].strip()
+                complete_shortener_verify_for_user(chat_id, msg.get("from", {}), tok)
                 return jsonify({"status": "ok"}), 200
 
             target_episode_id = None
-            if "start=ep_" in full_text:
-                try:
-                    sub = full_text.split("start=")[1]
-                    target_episode_id = sub.split()[0].split("&")[0]
-                except Exception:
-                    target_episode_id = None
-            elif cmd_token == "/start" and len(parts) > 1 and parts[1].strip().startswith("ep_"):
-                target_episode_id = parts[1].strip()
+            if start_arg.startswith("ep_"):
+                target_episode_id = start_arg
 
             missing_channels = get_missing_channels(user_id)
             if missing_channels:
