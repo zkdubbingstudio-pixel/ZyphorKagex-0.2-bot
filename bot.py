@@ -493,7 +493,12 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
     owner_uid = str(row.get("user_id") or "")
     status = str(row.get("status") or "")
     started_dt = parse_naive_utc(row.get("verify_ready_at"))
-    elapsed_s = int((_now_naive() - started_dt).total_seconds()) if started_dt else 0
+
+    if not started_dt:
+        send_telegram_message(chat_id, "❌ Start time record nahi mila. Dobara link open karein.")
+        return
+
+    elapsed_s = max(0, int((_now_naive() - started_dt).total_seconds()))
 
     if owner_uid and owner_uid != uid:
         requests.patch(
@@ -524,7 +529,7 @@ def complete_shortener_verify_for_user(chat_id, user_obj: dict, tok: str):
         _notify_bypass_to_admins(uid, uhandle, elapsed_s, f"Returned in {elapsed_s}s (< {PASS_WAIT_SECONDS}s)", camp_id)
         send_telegram_message(
             chat_id,
-            f"🚫 **Bypass Detected!** Aap `{elapsed_s}s` mein aaye hain (`{PASS_WAIT_SECONDS}s` / 2 min zaroori tha). Link nahi milega."
+            f"🚫 **Bypass Detected!** Aap `{elapsed_s}s` mein aaye hain (`{PASS_WAIT_SECONDS}s` zaroori tha). Link nahi milega."
         )
         return
 
