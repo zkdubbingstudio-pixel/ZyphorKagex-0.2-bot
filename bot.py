@@ -1,5 +1,4 @@
-python
-import os
+Import os
 import uuid
 import urllib.parse
 import requests
@@ -49,7 +48,6 @@ ADMIN_ONLY_COMMANDS = (
     "/broadcast",
     "/clear",
     "/setepad",
-    "/setepchannel",
     "/adduser",
     "/users",
     "/getlink",
@@ -965,84 +963,6 @@ def deliver_episode_link(chat_id, user_id, target_episode_id):
         send_telegram_message(chat_id, msg_text, reply_markup=keyboard)
 
 
-def deliver_free_channel_episode_link(chat_id, user_id, target_episode_id):
-    """Free users ke liye alag channel-verified episode link handler."""
-    uid_clean = str(user_id).strip()
-    ep_clean = str(target_episode_id).strip()
-
-    episode_ad_link = DEFAULT_AD_LINK
-    required_channel_id = ""
-    try:
-        ep_query_res = requests.get(
-            f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{ep_clean}&select=ad_link,required_channel_id",
-            headers=sb_headers(),
-            timeout=5
-        ).json()
-        if isinstance(ep_query_res, list) and len(ep_query_res) > 0:
-            episode_ad_link = ep_query_res[0].get("ad_link") or DEFAULT_AD_LINK
-            required_channel_id = str(ep_query_res[0].get("required_channel_id") or "").strip()
-    except Exception as e:
-        print(f"Fetch free episode settings error: {e}")
-
-    is_subscribed = False
-    if required_channel_id:
-        ch_target = int(required_channel_id) if required_channel_id.lstrip("-").isdigit() else required_channel_id
-        is_subscribed = is_single_channel_member(uid_clean, ch_target)
-
-    if is_subscribed:
-        try:
-            api_url = f"{WEB_APP_DOMAIN}/api/get-watch-token?episodeId={ep_clean}&userId={uid_clean}"
-            resp = requests.get(api_url, timeout=15)
-            res = resp.json() if resp.text.strip() else {}
-            if resp.ok and res.get("success") and res.get("token"):
-                token = res.get("token")
-                watch_url = f"{WEB_APP_DOMAIN}/watch.html?token={token}&userId={uid_clean}"
-                keyboard = {
-                    "inline_keyboard": [
-                        [
-                            {
-                                "text": "▶️ Watch Anime Now",
-                                "web_app": {"url": watch_url}
-                            }
-                        ]
-                    ]
-                }
-                send_telegram_message(
-                    chat_id,
-                    "🎬 **Kitsu Player Ready!**\n\n• Channel verify ho gaya hai. Neeche button se episode dekhein!",
-                    reply_markup=keyboard
-                )
-            else:
-                err_detail = res.get("message") or res.get("error") or f"HTTP {resp.status_code}"
-                send_telegram_message(chat_id, f"❌ Watch token error: `{err_detail}`")
-        except Exception as e:
-            send_telegram_message(chat_id, f"❌ Server connection error: `{str(e)}`")
-    else:
-        keyboard = {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "🔗 Watch via Ads (Protected Link)",
-                        "url": episode_ad_link
-                    }
-                ],
-                [
-                    {
-                        "text": "💎 Buy Premium (Remove Ads)",
-                        "url": BUY_PREMIUM_URL
-                    }
-                ]
-            ]
-        }
-        send_telegram_message(
-            chat_id,
-            "🎬 **Free Episode Link (With Ads):**\n\n"
-            "• Aapne required channel join nahi kiya hai, isliye is episode ki ad-protected link niche di gayi hai.\n"
-            "• Ads cross karke episode dekhein!",
-            reply_markup=keyboard
-        )
-
-
 # --- One-Time / 30s Fallback Channel Redirect Endpoint ---
 @app.route("/go-channel/<tok>", methods=["GET"])
 def go_channel_once(tok):
@@ -1779,64 +1699,6 @@ def webhook(subpath=''):
                     send_telegram_message(chat_id, f"❌ Error: {str(e)}")
                 return jsonify({"status": "ok"}), 200
 
-            if cmd_token == "/setepchannel":
-                try:
-                    sc_parts = full_text.split(maxsplit=3)
-                    if len(sc_parts) < 3:
-                        send_telegram_message(
-                            chat_id,
-                            "⚠️ Sahi format use karein:\n"
-                            "`/setepchannel <ep_id_ya_link> <channel_id_ya_@username> [ad_link]`\n\n"
-                            "Example:\n`/setepchannel ep_1797994671081 -1001234567890 https://shrinkme.click/abc`"
-                        )
-                        return jsonify({"status": "ok"}), 200
-
-                    raw_target = sc_parts[1].strip()
-                    ch_id_val = sc_parts[2].strip()
-                    opt_ad_link = sc_parts[3].strip() if len(sc_parts) > 3 else None
-
-                    target_ep_id = ""
-                    if "ep_" in raw_target:
-                        idx = raw_target.find("ep_")
-                        candidate = raw_target[idx:]
-                        target_ep_id = "".join([c for c in candidate if c.isalnum() or c == '_'])
-
-                    if not target_ep_id.startswith("ep_"):
-                        send_telegram_message(chat_id, "❌ Invalid Episode ID or Link!")
-                        return jsonify({"status": "ok"}), 200
-
-                    patch_data = {"required_channel_id": ch_id_val}
-                    if opt_ad_link:
-                        patch_data["ad_link"] = opt_ad_link
-
-                    headers = sb_headers(True)
-                    headers["Prefer"] = "return=minimal"
-                    resp = requests.patch(
-                        f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{target_ep_id}",
-                        json=patch_data,
-                        headers=headers,
-                        timeout=5
-                    )
-
-                    if resp.status_code in [200, 204]:
-                        premium_link = f"https://t.me/{BOT_USERNAME}?start={target_ep_id}"
-                        free_link = f"https://t.me/{BOT_USERNAME}?start=free_{target_ep_id}"
-                        extra = f"\n• **Ad Link:** `{opt_ad_link}`" if opt_ad_link else ""
-                        send_telegram_message(
-                            chat_id,
-                            f"✅ **Channel Verification Set Ho Gaya!**\n\n"
-                            f"• **Episode:** `{target_ep_id}`\n"
-                            f"• **Required Channel:** `{ch_id_val}`{extra}\n\n"
-                            f"💎 **Premium Link:** `{premium_link}`\n"
-                            f"🆓 **Free Channel Link:** `{free_link}`\n\n"
-                            "Ab bot ko us channel mein **admin** zaroor bana dein!"
-                        )
-                    else:
-                        send_telegram_message(chat_id, f"❌ Database update error: `{resp.text}`")
-                except Exception as e:
-                    send_telegram_message(chat_id, f"❌ Error: `{str(e)}`")
-                return jsonify({"status": "ok"}), 200
-
             if cmd_token == "/adduser":
                 try:
                     au_parts = full_text.split(maxsplit=2)
@@ -1924,11 +1786,6 @@ def webhook(subpath=''):
             if start_arg.startswith("verify_"):
                 tok = start_arg[7:].strip()
                 complete_shortener_verify_for_user(chat_id, msg.get("from", {}), tok)
-                return jsonify({"status": "ok"}), 200
-
-            if start_arg.startswith("free_ep_"):
-                free_ep_id = start_arg[len("free_"):].strip()
-                deliver_free_channel_episode_link(chat_id, user_id, free_ep_id)
                 return jsonify({"status": "ok"}), 200
 
             target_episode_id = None
